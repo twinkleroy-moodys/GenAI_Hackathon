@@ -1,0 +1,472 @@
+---
+title: "Employee Performance Analysis: Data Science Report"
+author: "Data Science Team"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width = 10, fig.height = 6)
+
+# Load required libraries
+library(tidyverse)
+library(broom)
+library(corrplot)
+library(DT)
+library(knitr)
+
+# Load data and results
+clean_data <- read_csv("../data/processed/clean_data.csv")
+prediction_results <- read_csv("../data/processed/prediction_results.csv")
+final_model <- readRDS("../models/final_model.rds")
+
+# Load configuration parameters
+config_params <- readRDS("../data/processed/config_params.rds")
+
+# Source functions for analysis
+source("../R/01_data_cleaning.R")
+source("../R/02_descriptive_analysis.R")
+source("../R/03_modeling.R")
+source("../R/04_prediction.R")
+```
+
+# Executive Summary
+
+This report presents a comprehensive analysis of employee performance using synthetic data. We employed a custom forward stepwise selection algorithm to build a linear regression model with a maximum of 4 features, using p-values and adjusted R² as selection criteria.
+
+## Key Findings
+
+```{r executive-summary, echo=FALSE}
+# Get model summary
+model_summary <- summary(final_model)
+selected_vars <- names(coef(final_model))[-1]  # Exclude intercept
+
+# Performance metrics
+fitted_vals <- fitted(final_model)
+residuals_vals <- residuals(final_model)
+rmse <- sqrt(mean(residuals_vals^2))
+adj_r2 <- model_summary$adj.r.squared
+
+cat("• Final model includes", length(selected_vars), "variables:", paste(selected_vars, collapse = ", "), "\n")
+cat("• Model explains", round(adj_r2 * 100, 1), "% of variance in performance scores\n")
+cat("• Root Mean Square Error (RMSE):", round(rmse, 2), "\n")
+cat("• Model successfully identifies key performance drivers\n")
+```
+
+# Data Overview
+
+## Dataset Characteristics
+
+```{r data-overview}
+# Data dimensions and structure
+cat("Dataset contains", nrow(clean_data), "observations and", ncol(clean_data), "variables\n\n")
+
+# Display all columns with sample data
+clean_data %>%
+  head(10) %>%
+  kable(caption = "Sample of Complete Clean Dataset (All Columns)") %>%
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"), 
+                           font_size = 10) %>%
+  kableExtra::scroll_box(width = "100%", height = "400px")
+```
+
+## Variable Descriptions
+
+```{r variable-descriptions}
+# Create variable description table
+variable_descriptions <- data.frame(
+  Variable = names(clean_data),
+  Type = sapply(clean_data, function(x) class(x)[1]),
+  Description = c(
+    "Unique employee identifier",
+    "Target variable: Employee performance score (0-100)",
+    "Employee age in years",
+    "Log-transformed income (log(income + 1))",
+    "Years of education completed",
+    "Years of work experience",
+    "Gender numeric encoding (1 = Female, 2 = Male)",
+    "City size numeric encoding (1 = Large, 2 = Medium, 3 = Small)",
+    "Department numeric encoding (1 = Engineering, 2 = Finance, 3 = HR, 4 = Marketing, 5 = Sales)",
+    "Degree indicator (1 = Has degree, 0 = No degree)",
+    "Remote work indicator (1 = Remote, 0 = On-site)"
+  )
+)
+
+variable_descriptions %>%
+  kable(caption = "Variable Descriptions and Types") %>%
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+## Categorical Variable Statistics
+
+```{r categorical-stats}
+# Load original data for categorical analysis
+raw_data <- read_csv("../data/raw/synthetic_data.csv")
+
+# Gender distribution
+gender_stats <- raw_data %>%
+  count(gender) %>%
+  mutate(percentage = round(n / sum(n) * 100, 1))
+
+# City size distribution
+city_stats <- raw_data %>%
+  count(city_size) %>%
+  mutate(percentage = round(n / sum(n) * 100, 1))
+
+# Department distribution
+dept_stats <- raw_data %>%
+  count(department) %>%
+  mutate(percentage = round(n / sum(n) * 100, 1))
+
+# Binary variables
+binary_stats <- raw_data %>%
+  summarise(
+    has_degree_pct = round(mean(has_degree, na.rm = TRUE) * 100, 1),
+    remote_work_pct = round(mean(remote_work, na.rm = TRUE) * 100, 1)
+  )
+
+cat("### Gender Distribution\n")
+gender_stats %>%
+  kable(col.names = c("Gender", "Count", "Percentage (%)")) %>%
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"))
+
+cat("\n### City Size Distribution\n")
+city_stats %>%
+  kable(col.names = c("City Size", "Count", "Percentage (%)")) %>%
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"))
+
+cat("\n### Department Distribution\n")
+dept_stats %>%
+  kable(col.names = c("Department", "Count", "Percentage (%)")) %>%
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"))
+
+cat("\n### Binary Variables\n")
+data.frame(
+  Variable = c("Has Degree", "Remote Work"),
+  Percentage_Yes = c(binary_stats$has_degree_pct, binary_stats$remote_work_pct)
+) %>%
+  kable(col.names = c("Variable", "Percentage Yes (%)")) %>%
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+## Data Quality Assessment
+
+```{r data-quality}
+# Get data quality summary for original data
+quality_summary <- get_data_quality_summary(raw_data)
+
+if(nrow(quality_summary$missing_summary) > 0) {
+  quality_summary$missing_summary %>%
+    kable(caption = "Missing Values in Original Data") %>%
+    kableExtra::kable_styling(bootstrap_options = c("striped", "hover"))
+} else {
+  cat("No missing values detected in the dataset.\n")
+}
+```
+
+# Exploratory Data Analysis
+
+## Target Variable Distribution
+
+```{r target-distribution, fig.cap="Distribution of Performance Scores"}
+ggplot(clean_data, aes(x = performance_score)) +
+  geom_histogram(bins = 30, fill = "steelblue", alpha = 0.7, color = "white") +
+  geom_vline(aes(xintercept = mean(performance_score)), color = "red", linetype = "dashed", size = 1) +
+  labs(title = "Distribution of Employee Performance Scores",
+       x = "Performance Score", y = "Frequency",
+       subtitle = paste("Mean:", round(mean(clean_data$performance_score), 1))) +
+  theme_minimal()
+```
+
+## Summary Statistics
+
+```{r summary-stats}
+# Summary statistics for key variables
+clean_data %>%
+  select(performance_score, age, log_income, education_years, experience_years) %>%
+  summarise_all(list(
+    Mean = ~round(mean(., na.rm = TRUE), 2),
+    Median = ~round(median(., na.rm = TRUE), 2),
+    SD = ~round(sd(., na.rm = TRUE), 2),
+    Min = ~min(., na.rm = TRUE),
+    Max = ~max(., na.rm = TRUE)
+  )) %>%
+  gather(variable, value) %>%
+  separate(variable, into = c("variable", "statistic"), sep = "_(?=[^_]+$)") %>%
+  spread(statistic, value) %>%
+  kable(caption = "Summary Statistics for Key Variables") %>%
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+## Correlation Analysis
+
+```{r correlation-analysis, fig.cap="Correlation Matrix of Numeric Variables"}
+# Calculate correlations
+numeric_vars <- clean_data %>%
+  select(-employee_id) %>%
+  select_if(is.numeric)
+
+correlation_matrix <- cor(numeric_vars, use = "complete.obs")
+
+# Create correlation plot
+corrplot(correlation_matrix, method = "color", type = "upper", 
+         order = "hclust", tl.cex = 0.8, tl.col = "black",
+         title = "Correlation Matrix", mar = c(0,0,1,0))
+```
+
+## Key Relationships
+
+```{r key-relationships, fig.cap="Performance Score vs Key Predictors"}
+clean_data %>%
+  select(performance_score, age, log_income, education_years, experience_years) %>%
+  gather(variable, value, -performance_score) %>%
+  ggplot(aes(x = value, y = performance_score)) +
+  geom_point(alpha = 0.5, color = "steelblue") +
+  geom_smooth(method = "lm", se = TRUE, color = "red") +
+  facet_wrap(~variable, scales = "free_x") +
+  labs(title = "Performance Score vs Key Predictors",
+       x = "Predictor Value", y = "Performance Score") +
+  theme_minimal()
+```
+
+# Model Development
+
+## Forward Stepwise Selection Process
+
+```{r stepwise-config, echo=FALSE}
+# Display the actual configuration parameters used in the analysis
+cat("**Configuration Parameters Used:**\n")
+cat("- **Maximum Features**: ", config_params$max_features, " variables\n", sep = "")
+cat("- **P-value Threshold**: ", config_params$p_threshold, " (for variable inclusion)\n", sep = "")
+cat("- **Selection Criterion**: Adjusted R² improvement and p-value threshold\n")
+cat("- **Stopping Rules**: No significant improvement or maximum features reached\n")
+cat("- **Analysis Date**: ", as.character(config_params$analysis_date), "\n\n", sep = "")
+```
+
+Our custom forward stepwise selection algorithm uses the above configuration parameters to systematically build the optimal model.
+
+```{r stepwise-process}
+# Recreate selection process using the same parameters as the main analysis
+selection_results <- forward_stepwise_selection(clean_data, 
+                                               max_features = config_params$max_features,
+                                               p_threshold = config_params$p_threshold)
+
+# Display selection process
+if(length(selection_results$selection_process) > 0) {
+  process_df <- map_dfr(selection_results$selection_process, function(step) {
+    if(!is.null(step$selected_var)) {
+      data.frame(
+        Step = step$step,
+        Variable_Added = step$selected_var,
+        Adj_R_Squared = round(step$new_adj_r2, 4),
+        Improvement = round(step$adj_r2_improvement, 4)
+      )
+    }
+  })
+  
+  if(nrow(process_df) > 0) {
+    process_df %>%
+      kable(caption = "Forward Stepwise Selection Process") %>%
+      kableExtra::kable_styling(bootstrap_options = c("striped", "hover"))
+  }
+}
+```
+
+## Final Model Summary
+
+```{r model-summary}
+# Display model summary
+model_summary <- summary(final_model)
+tidy_model <- tidy(final_model)
+
+tidy_model %>%
+  mutate(
+    estimate = round(estimate, 4),
+    std.error = round(std.error, 4),
+    statistic = round(statistic, 2),
+    p.value = round(p.value, 4)
+  ) %>%
+  kable(caption = "Final Model Coefficients") %>%
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"))
+
+# Model performance metrics
+cat("\nModel Performance Metrics:\n")
+cat("R-squared:", round(model_summary$r.squared, 4), "\n")
+cat("Adjusted R-squared:", round(model_summary$adj.r.squared, 4), "\n")
+cat("F-statistic:", round(model_summary$fstatistic[1], 2), "\n")
+cat("p-value:", format.pval(pf(model_summary$fstatistic[1], 
+                              model_summary$fstatistic[2], 
+                              model_summary$fstatistic[3], 
+                              lower.tail = FALSE)), "\n")
+```
+
+## Feature Importance
+
+```{r feature-importance}
+# Analyze feature importance
+feature_importance <- analyze_feature_importance(final_model)
+
+if(nrow(feature_importance) > 1 || feature_importance$variable[1] != "intercept_only") {
+  feature_importance %>%
+    select(variable, coefficient, std_error, t_value, p_value, importance_rank) %>%
+    mutate(
+      coefficient = round(coefficient, 4),
+      std_error = round(std_error, 4),
+      t_value = round(t_value, 2),
+      p_value = round(p_value, 4)
+    ) %>%
+    arrange(importance_rank) %>%
+    kable(caption = "Feature Importance (Ranked by |t-value|)") %>%
+    kableExtra::kable_styling(bootstrap_options = c("striped", "hover"))
+} else {
+  cat("Model contains only intercept term.\n")
+}
+```
+
+# Model Diagnostics
+
+## Residual Analysis
+
+```{r residual-analysis, fig.cap="Model Diagnostic Plots"}
+# Create diagnostic plots
+par(mfrow = c(2, 2))
+plot(final_model)
+```
+
+
+## Assumption Testing
+
+```{r assumption-tests}
+# Normality test
+residuals_vals <- residuals(final_model)
+normality_test <- shapiro.test(residuals_vals)
+
+cat("Shapiro-Wilk Normality Test:\n")
+cat("W =", round(normality_test$statistic, 4), "\n")
+cat("p-value =", format.pval(normality_test$p.value), "\n")
+
+if(normality_test$p.value > 0.05) {
+  cat("Conclusion: Residuals appear to be normally distributed (p > 0.05)\n")
+} else {
+  cat("Conclusion: Residuals may not be normally distributed (p ≤ 0.05)\n")
+}
+```
+
+# Predictions and Results
+
+## Prediction Accuracy
+
+```{r prediction-accuracy}
+# Calculate accuracy metrics
+accuracy_metrics <- calculate_prediction_accuracy(prediction_results)
+
+metrics_df <- data.frame(
+  Metric = c("RMSE", "MAE", "MAPE (%)", "R-squared", "95% Coverage (%)"),
+  Value = c(
+    round(accuracy_metrics$rmse, 2),
+    round(accuracy_metrics$mae, 2),
+    round(accuracy_metrics$mape, 2),
+    round(accuracy_metrics$r_squared, 4),
+    round(accuracy_metrics$coverage_95, 1)
+  )
+)
+
+metrics_df %>%
+  kable(caption = "Prediction Accuracy Metrics") %>%
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+## Actual vs Predicted
+
+```{r actual-vs-predicted, fig.cap="Actual vs Predicted Performance Scores"}
+ggplot(prediction_results, aes(x = performance_score, y = fitted_values)) +
+  geom_point(alpha = 0.6, color = "steelblue") +
+  geom_abline(intercept = 0, slope = 1, color = "red", linetype = "dashed", size = 1) +
+  geom_smooth(method = "lm", se = TRUE, color = "darkgreen") +
+  labs(title = "Actual vs Predicted Performance Scores",
+       x = "Actual Performance Score", 
+       y = "Predicted Performance Score") +
+  theme_minimal()
+
+# Calculate correlation
+correlation <- cor(prediction_results$performance_score, prediction_results$fitted_values)
+cat("Correlation between actual and predicted:", round(correlation, 4))
+```
+
+## Confidence Intervals
+
+```{r confidence-intervals, fig.cap="Prediction Confidence Intervals (Sample)"}
+# Sample for visualization - sorted by fitted values (same as PNG version)
+sample_data <- prediction_results %>%
+  arrange(fitted_values) %>%
+  mutate(index = row_number()) %>%
+  slice_sample(n = min(200, nrow(.))) %>%
+  ggplot(aes(x = index)) +
+  geom_ribbon(aes(ymin = conf_lower, ymax = conf_upper), alpha = 0.3, fill = "lightblue") +
+  geom_point(aes(y = performance_score), color = "red", alpha = 0.7) +
+  geom_point(aes(y = fitted_values), color = "blue", alpha = 0.7) +
+  labs(title = "Confidence Intervals for Predictions (Sample)",
+       x = "Observation Index", y = "Performance Score",
+       subtitle = "Red: Actual, Blue: Predicted, Band: 95% Confidence Interval") +
+  theme_minimal()
+
+print(sample_data)
+```
+
+# Conclusions and Recommendations
+
+## Key Insights
+
+```{r conclusions, echo=FALSE}
+# Extract key insights
+selected_vars <- names(coef(final_model))[-1]
+adj_r2 <- summary(final_model)$adj.r.squared
+rmse <- sqrt(mean(residuals(final_model)^2))
+
+cat("1. **Model Performance**: The final model explains", round(adj_r2 * 100, 1), "% of the variance in employee performance scores.\n\n")
+
+if(length(selected_vars) > 0) {
+  cat("2. **Key Drivers**: The most important predictors of performance are:\n")
+  feature_imp <- analyze_feature_importance(final_model)
+  if(nrow(feature_imp) > 1 || feature_imp$variable[1] != "intercept_only") {
+    for(i in 1:min(3, nrow(feature_imp))) {
+      cat("   -", feature_imp$variable[i], "(coefficient:", round(feature_imp$coefficient[i], 3), ")\n")
+    }
+  }
+  cat("\n")
+}
+
+cat("3. **Prediction Accuracy**: The model achieves an RMSE of", round(rmse, 2), "points on the performance scale.\n\n")
+
+cat("4. **Model Reliability**: The forward stepwise selection process ensures that only statistically significant variables (p <", config_params$p_threshold, ") are included.\n\n")
+```
+
+## Business Recommendations
+
+Based on the analysis results:
+
+1. **Focus on Key Drivers**: Prioritize the variables identified as most important for performance improvement initiatives.
+
+2. **Data Collection**: Continue collecting data on the identified key variables to refine the model over time.
+
+3. **Performance Monitoring**: Use the model to identify employees who may benefit from additional support or development opportunities.
+
+4. **Model Updates**: Regularly retrain the model with new data to maintain prediction accuracy.
+
+## Technical Notes
+
+- **Model Type**: Linear regression with forward stepwise selection
+- **Selection Criteria**: p-value < `r config_params$p_threshold` and adjusted R² improvement
+- **Maximum Features**: `r config_params$max_features` variables
+- **Sample Size**: `r nrow(clean_data)` observations
+- **Missing Data**: Handled through median imputation and logical inference
+
+---
+
+*Report generated on `r Sys.Date()` using R `r R.version.string`* 
